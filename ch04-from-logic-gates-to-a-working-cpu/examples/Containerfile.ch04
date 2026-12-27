@@ -1,0 +1,8 @@
+# Containerfile.ch04
+FROM ubuntu:24.04
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y \
+        iverilog verilator yosys z3 nextpnr-ice40 fpga-icestorm \
+        gcc-riscv64-unknown-elf python3 make git ca-certificates && \
+    git clone --depth 1 https://github.com/YosysHQ/sby.git /tmp/sby && \
+    make -C /tmp/sby install && rm -rf /tmp/sby /var/lib/apt/lists/*
+WORKDIR /work

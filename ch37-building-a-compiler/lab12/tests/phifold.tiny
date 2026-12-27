@@ -1,0 +1,14 @@
+// tests/phifold.tiny - found by Lab 12's random testing: SCCP folds the first of three phis
+extern int printf(char *fmt, int a);
+int f(int p) {
+    int x = 1; int j; int a[4]; char c[4];
+    a[0] = 0; c[0] = 5;
+    if (1) {
+        for (j = 0; j < 1; j = j + 1) { }
+        x = x + c[0];
+    } else {
+        int *q = &a[0]; x = x + *q;
+    }
+    return x + p;
+}
+int main() { printf("f(10) = %d\n", f(10)); return 0; }

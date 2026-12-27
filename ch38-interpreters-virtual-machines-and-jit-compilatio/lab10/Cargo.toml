@@ -1,0 +1,6 @@
+[dependencies]
+cranelift-codegen = "0.138.2"
+cranelift-frontend = "0.138.2"
+cranelift-module = "0.138.2"
+cranelift-jit = "0.138.2"
+cranelift-native = "0.138.2"

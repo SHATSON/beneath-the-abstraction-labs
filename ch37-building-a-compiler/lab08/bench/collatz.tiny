@@ -1,0 +1,15 @@
+// bench/collatz.tiny
+extern int printf(char *fmt, int a, int b);
+int main() {
+    int n; int best = 0; int arg = 0;
+    for (n = 1; n < 1000000; n = n + 1) {
+        int x = n; int steps = 0;
+        while (x != 1) {
+            if (x % 2 == 0) x = x / 2; else x = 3 * x + 1;
+            steps = steps + 1;
+        }
+        if (steps > best) { best = steps; arg = n; }
+    }
+    printf("longest chain below 1000000 starts at %d (%d steps)\n", arg, best);
+    return 0;
+}

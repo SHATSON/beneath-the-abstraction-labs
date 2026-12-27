@@ -1,0 +1,371 @@
+/* mjit.dasc - Lab 9: a method JIT for Mini, written with DynASM.
+       mjit [--threshold N] [--stats] prog.mini      (default threshold: 1000 calls; 0 = never compile)
+   Mini runs in a stack-bytecode interpreter (Lab 3's).  Each call of a function is counted; when the
+   count reaches the threshold, the function's whole bytecode is translated to x86-64 with DynASM, and
+   every later call runs the machine code.  The translation is a template JIT like Lab 8's, with one
+   improvement: the top of Mini's operand stack is kept in rax, and only the values below it are on the
+   machine stack.  Locals live in the native frame, at [rbp - 8 - 8*i].
+   All calls go through table[f]: native code for a compiled function, or a trampoline that interprets it.
+   Arguments are passed as a pointer to the first argument; argument i is at ptr[-i], because the
+   machine stack grows downwards and the arguments were pushed in order. */
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include "../mini/front.h"
+#include "../mini/bc.h"
+#include "../src/luajit/dynasm/dasm_proto.h"
+#include "../src/luajit/dynasm/dasm_x86.h"
+
+|.arch x64
+|.actionlist actions
+|.section code
+|.globals GLOB_
+
+typedef int64_t (*Native)(int64_t *args, int f);
+
+static BcProgram *BP;
+static int64_t *globals;
+static Native *table;                                  /* table[f]: how to call function f */
+static long *calls;                                    /* call counts, for the threshold */
+static long threshold = 1000, ncompiled, native_calls, interp_calls;
+
+static void jit_print(int64_t v) { printf("%lld\n", (long long)v); }
+static void jit_div0(int line) { fflush(stdout); fprintf(stderr, "line %d: runtime error: division by zero\n", line); exit(1); }
+
+/* ---------- the compiler ---------- */
+static int compile(int fidx) {
+    BcFunc *fn = &BP->funcs[fidx];
+    dasm_State *state, **Dst = &state;
+    void *labels[GLOB__MAX];
+    dasm_init(Dst, DASM_MAXSECTION);
+    dasm_setupglobal(Dst, labels, GLOB__MAX);
+    dasm_setup(Dst, actions);
+    dasm_growpc(Dst, fn->len + 1);                     /* a dynamic label for every byte offset */
+
+    int frame = (fn->nlocals * 8 + 15) & ~15;          /* keeps rsp 16-byte aligned */
+    |.code
+    | push rbp
+    | mov rbp, rsp
+    | sub rsp, frame
+    for (int i = 0; i < fn->nlocals; i++) {            /* copy the arguments in, zero the other locals */
+        if (i < fn->nparams) {
+            | mov rax, [rdi - 8*i]
+            | mov [rbp - 8 - 8*i], rax
+        } else {
+            | mov qword [rbp - 8 - 8*i], 0
+        }
+    }
+
+    /* depth[pc]: the operand stack depth on entry to each instruction, found by following the code */
+    int *depth = malloc((fn->len + 1) * sizeof(int));
+    for (int i = 0; i <= fn->len; i++) depth[i] = -1;
+    depth[0] = 0;
+    for (int pc = 0; pc < fn->len; pc += 1 + 4 * bc_has_arg[fn->code[pc]]) {
+        int op = fn->code[pc], d = depth[pc], next = pc + 1 + 4 * bc_has_arg[op];
+        if (d < 0) continue;                           /* unreachable */
+        int32_t x = bc_has_arg[op] ? bc_arg(fn->code + pc + 1) : 0;
+        int after;
+        switch (op) {
+        case BC_CONST: case BC_LOADL: case BC_LOADG: case BC_DUP: after = d + 1; break;
+        case BC_STOREL: case BC_STOREG: case BC_PRINT: case BC_POP: case BC_JUMPF: after = d - 1; break;
+        case BC_NEG: case BC_NOT: after = d; break;
+        case BC_CALL: after = d - BP->funcs[x].nparams + 1; break;
+        case BC_JUMP: case BC_RET: case BC_HALT: after = -1; break;
+        default: if (op >= BC_ADD && op <= BC_NE) { after = d - 1; break; }
+                 fprintf(stderr, "mjit: cannot compile %s in %s\n", bc_name[op], fn->name); return 0;
+        }
+        if (op == BC_JUMP || op == BC_JUMPF) depth[x] = op == BC_JUMP ? d : d - 1;
+        if (after >= 0 && next <= fn->len) depth[next] = after;
+    }
+
+    for (int pc = 0; pc < fn->len; pc += 1 + 4 * bc_has_arg[fn->code[pc]]) {
+        int op = fn->code[pc], d = depth[pc], line = fn->lines[pc];
+        int32_t x = bc_has_arg[op] ? bc_arg(fn->code + pc + 1) : 0;
+        |=>pc:
+        if (d < 0) continue;
+        switch (op) {
+        case BC_CONST:
+            if (d > 0) {
+                | push rax
+            }
+            | mov rax, x
+            break;
+        case BC_LOADL:
+            if (d > 0) {
+                | push rax
+            }
+            | mov rax, [rbp - 8 - 8*x]
+            break;
+        case BC_STOREL:
+            | mov [rbp - 8 - 8*x], rax
+            if (d > 1) {
+                | pop rax
+            }
+            break;
+        case BC_LOADG:
+            if (d > 0) {
+                | push rax
+            }
+            | mov64 rcx, (uintptr_t)&globals[x]
+            | mov rax, [rcx]
+            break;
+        case BC_STOREG:
+            | mov64 rcx, (uintptr_t)&globals[x]
+            | mov [rcx], rax
+            if (d > 1) {
+                | pop rax
+            }
+            break;
+        case BC_ADD:
+            | pop rcx
+            | add rax, rcx
+            break;
+        case BC_MUL:
+            | pop rcx
+            | imul rax, rcx
+            break;
+        case BC_SUB:
+            | mov rcx, rax
+            | pop rax
+            | sub rax, rcx
+            break;
+        case BC_DIV: case BC_MOD:
+            | mov rcx, rax
+            | test rcx, rcx
+            | jnz >1
+            | mov edi, line
+            | mov64 rax, (uintptr_t)jit_div0
+            | call rax
+            |1:
+            | pop rax
+            | cqo
+            | idiv rcx
+            if (op == BC_MOD) {
+                | mov rax, rdx
+            }
+            break;
+        case BC_LT: case BC_LE: case BC_GT: case BC_GE: case BC_EQ: case BC_NE:
+            | mov rcx, rax
+            | pop rax
+            | cmp rax, rcx
+            switch (op) {
+            case BC_LT:
+                | setl al
+                break;
+            case BC_LE:
+                | setle al
+                break;
+            case BC_GT:
+                | setg al
+                break;
+            case BC_GE:
+                | setge al
+                break;
+            case BC_EQ:
+                | sete al
+                break;
+            default:
+                | setne al
+                break;
+            }
+            | movzx eax, al
+            break;
+        case BC_NEG:
+            | neg rax
+            break;
+        case BC_NOT:
+            | test rax, rax
+            | sete al
+            | movzx eax, al
+            break;
+        case BC_JUMP:
+            | jmp =>x
+            break;
+        case BC_JUMPF:
+            | test rax, rax
+            if (d > 1) {
+                | pop rax                              // pop does not change the flags
+            }
+            | jz =>x
+            break;
+        case BC_DUP:
+            | push rax
+            break;
+        case BC_POP:
+            if (d > 1) {
+                | pop rax
+            }
+            break;
+        case BC_PRINT: case BC_CALL: {
+            /* push the top too, so that the arguments (or the value) are all on the machine stack */
+            int n = op == BC_CALL ? BP->funcs[x].nparams : 1;
+            if (d > 0) {
+                | push rax
+            }
+            int pad = d % 2 != 0;                      /* d values are now on the machine stack */
+            if (op == BC_PRINT) {
+                | mov rdi, [rsp]
+                if (pad) {
+                    | sub rsp, 8
+                }
+                | mov64 rax, (uintptr_t)jit_print
+                | call rax
+                | add rsp, 8 * (1 + pad)
+                if (d > 1) {
+                    | pop rax
+                }
+            } else {
+                if (n > 0) {
+                    | lea rdi, [rsp + 8*(n-1)]
+                } else {
+                    | mov rdi, rsp
+                }
+                if (pad) {
+                    | sub rsp, 8
+                }
+                | mov esi, x
+                | mov64 rcx, (uintptr_t)&table[x]
+                | call qword [rcx]
+                | add rsp, 8 * (n + pad)               // the result is in rax: the new top of the stack
+            }
+            break;
+        }
+        case BC_RET:
+            | mov rsp, rbp
+            | pop rbp
+            | ret
+            break;
+        }
+    }
+    free(depth);
+
+    size_t size;
+    if (dasm_link(Dst, &size) != DASM_S_OK) { fprintf(stderr, "mjit: dasm_link failed\n"); return 0; }
+    void *mem = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    dasm_encode(Dst, mem);
+    dasm_free(Dst);
+    mprotect(mem, size, PROT_READ | PROT_EXEC);
+    if (getenv("MJIT_DUMP")) {                         /* write the code to <name>.bin for objdump */
+        char path[256]; snprintf(path, sizeof path, "%s.bin", fn->name);
+        FILE *f = fopen(path, "wb"); fwrite(mem, 1, size, f); fclose(f);
+        fprintf(stderr, "mjit: %s at %p, %zu bytes\n", fn->name, mem, size);
+    }
+    table[fidx] = (Native)mem;
+    ncompiled++;
+    return 1;
+}
+
+/* ---------- the interpreter ---------- */
+static int64_t trampoline(int64_t *args, int f);
+#define STACK_SIZE (1 << 20)
+typedef struct { BcFunc *fn; const uint8_t *pc; int64_t *base; } Frame;
+static int64_t *stack, *stack_top;                     /* shared by nested interpreter activations */
+
+static void error(BcFunc *fn, const uint8_t *pc, const char *msg) {
+    fflush(stdout); fprintf(stderr, "line %d: runtime error: %s\n", fn->lines[pc - fn->code], msg); exit(1);
+}
+
+/* run function f, whose arguments are already at base[0..nparams-1], until it returns */
+static int64_t interpret(int f, int64_t *base) {
+    Frame frames[256]; int nframes = 0;
+    BcFunc *fn = &BP->funcs[f];
+    int64_t *sp = base + fn->nparams;
+    for (int i = fn->nparams; i < fn->nlocals; i++) *sp++ = 0;
+    const uint8_t *pc = fn->code;
+    interp_calls++;
+#define ARG bc_arg(pc + 1)
+#define BINOP(op) { int64_t b = *--sp; sp[-1] = sp[-1] op b; pc++; break; }
+    for (;;) {
+        switch (*pc) {
+        case BC_CONST:  *sp++ = ARG; pc += 5; break;
+        case BC_LOADL:  *sp++ = base[ARG]; pc += 5; break;
+        case BC_STOREL: base[ARG] = *--sp; pc += 5; break;
+        case BC_LOADG:  *sp++ = globals[ARG]; pc += 5; break;
+        case BC_STOREG: globals[ARG] = *--sp; pc += 5; break;
+        case BC_ADD: BINOP(+)
+        case BC_SUB: BINOP(-)
+        case BC_MUL: BINOP(*)
+        case BC_DIV: if (sp[-1] == 0) error(fn, pc, "division by zero"); BINOP(/)
+        case BC_MOD: if (sp[-1] == 0) error(fn, pc, "division by zero"); BINOP(%)
+        case BC_LT: BINOP(<)
+        case BC_LE: BINOP(<=)
+        case BC_GT: BINOP(>)
+        case BC_GE: BINOP(>=)
+        case BC_EQ: BINOP(==)
+        case BC_NE: BINOP(!=)
+        case BC_NEG: sp[-1] = -sp[-1]; pc++; break;
+        case BC_NOT: sp[-1] = !sp[-1]; pc++; break;
+        case BC_JUMP: pc = fn->code + ARG; break;
+        case BC_JUMPF: if (*--sp == 0) pc = fn->code + ARG; else pc += 5; break;
+        case BC_CALL: {
+            int g = ARG; BcFunc *callee = &BP->funcs[g];
+            if (++calls[g] == threshold) compile(g);
+            if (table[g] != trampoline) {              /* compiled: call the machine code */
+                int64_t args[16];
+                for (int i = 0; i < callee->nparams; i++) args[15 - i] = sp[i - callee->nparams];
+                sp -= callee->nparams;
+                stack_top = sp;
+                native_calls++;
+                *sp++ = table[g](&args[15], g);        /* argument i at ptr[-i] */
+                pc += 5; break;
+            }
+            if (nframes == 256) error(fn, pc, "stack overflow");
+            frames[nframes++] = (Frame){fn, pc + 5, base};
+            base = sp - callee->nparams;
+            for (int i = callee->nparams; i < callee->nlocals; i++) *sp++ = 0;
+            if (sp + 256 > stack + STACK_SIZE) error(fn, pc, "stack overflow");
+            fn = callee; pc = fn->code;
+            break;
+        }
+        case BC_RET: {
+            int64_t r = sp[-1];
+            if (nframes == 0) return r;                /* the function we were called for */
+            sp = base; *sp++ = r;
+            Frame *fr = &frames[--nframes];
+            fn = fr->fn; pc = fr->pc; base = fr->base;
+            break;
+        }
+        case BC_PRINT: printf("%lld\n", (long long)*--sp); pc++; break;
+        case BC_POP: sp--; pc++; break;
+        case BC_DUP: sp[0] = sp[-1]; sp++; pc++; break;
+        case BC_HALT: return 0;
+        default: error(fn, pc, "bad opcode");
+        }
+    }
+}
+
+/* called from machine code for a function that is not compiled (yet) */
+static int64_t trampoline(int64_t *args, int f) {
+    BcFunc *fn = &BP->funcs[f];
+    if (++calls[f] == threshold && compile(f)) { native_calls++; return table[f](args, f); }
+    int64_t *base = stack_top;
+    for (int i = 0; i < fn->nparams; i++) base[i] = args[-i];
+    stack_top = base + fn->nlocals + 256;              /* room for this activation */
+    int64_t r = interpret(f, base);
+    stack_top = base;
+    return r;
+}
+
+int main(int argc, char **argv) {
+    const char *path = NULL; int stats = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--threshold") && i + 1 < argc) threshold = atol(argv[++i]);
+        else if (!strcmp(argv[i], "--stats")) stats = 1;
+        else path = argv[i];
+    }
+    if (!path) { fprintf(stderr, "usage: mjit [--threshold N] [--stats] prog.mini\n"); return 2; }
+    BP = compile_stack(parse_program(read_file(path), path));
+    globals = calloc(BP->nglobals + 1, sizeof *globals);
+    table = calloc(BP->nfuncs, sizeof *table);
+    for (int i = 0; i < BP->nfuncs; i++) table[i] = trampoline;
+    calls = calloc(BP->nfuncs, sizeof *calls);
+    if (threshold <= 0) threshold = -1;                /* never reached */
+    stack = calloc(STACK_SIZE, sizeof *stack);
+    stack_top = stack;
+    interpret(0, stack);
+    if (stats) fprintf(stderr, "compiled %ld functions; %ld native calls from the interpreter, %ld interpreter activations\n",
+                       ncompiled, native_calls, interp_calls);
+    return 0;
+}

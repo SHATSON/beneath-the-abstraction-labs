@@ -1,0 +1,8 @@
+# prometheus.yml - the live demo: scrape the shop every second, evaluate the time-compressed SLO rules.
+global:
+  scrape_interval: 1s
+  evaluation_interval: 1s
+rule_files: [slo-demo.rules.yml]
+scrape_configs:
+  - job_name: shop
+    static_configs: [{ targets: ["127.0.0.1:9464"] }]

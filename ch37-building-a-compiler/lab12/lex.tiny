@@ -1,0 +1,134 @@
+// lex.tiny - Lab 12: Tiny's lexer, written in Tiny.  Reads a Tiny program on standard input and prints
+// the same token listing as Lab 1's tokens.c.  It assumes the input is valid: no error messages.
+extern int getchar();
+extern int putchar(int c);
+
+char src[200000];        // the whole input, 0-terminated
+int len;
+int p;                   // current offset in src
+int line; int col;
+
+int isdigit(int c) { return c >= '0' && c <= '9'; }
+int isalpha(int c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; }
+int isspace(int c) { return c == ' ' || c == '\t' || c == '\n' || c == 13; }
+
+void advance() {
+    if (src[p] == '\n') { line = line + 1; col = 1; } else col = col + 1;
+    p = p + 1;
+}
+
+// output helpers: printf is not needed, which keeps the external interface to two functions
+void putstr(char *s) { int i = 0; while (s[i]) { putchar(s[i]); i = i + 1; } }
+int ndigits(int n) { int d = 1; while (n >= 10) { n = n / 10; d = d + 1; } return d; }
+void putnum(int n) { if (n >= 10) putnum(n / 10); putchar('0' + n % 10); }
+void spaces(int n) { while (n > 0) { putchar(' '); n = n - 1; } }
+int strlen(char *s) { int i = 0; while (s[i]) i = i + 1; return i; }
+void puthex(int c) { char *h = "0123456789abcdef"; putchar(h[c / 16]); putchar(h[c % 16]); }
+
+// "%3d:%-3d %-12s"
+void head(int l, int c, char *name) {
+    spaces(3 - ndigits(l)); putnum(l); putchar(':');
+    putnum(c); spaces(3 - ndigits(c)); putchar(' ');
+    putstr(name); spaces(12 - strlen(name));
+}
+
+// does the identifier src[s..p) spell the keyword kw?
+int same(int s, char *kw) {
+    int i = 0;
+    while (s + i < p && kw[i] && src[s + i] == kw[i]) i = i + 1;
+    return s + i == p && kw[i] == 0;
+}
+
+char *keyword(int s) {
+    if (same(s, "int")) return "'int'";       if (same(s, "char")) return "'char'";
+    if (same(s, "void")) return "'void'";     if (same(s, "if")) return "'if'";
+    if (same(s, "else")) return "'else'";     if (same(s, "while")) return "'while'";
+    if (same(s, "for")) return "'for'";       if (same(s, "return")) return "'return'";
+    if (same(s, "extern")) return "'extern'";
+    return 0;
+}
+
+int escape() {                                   // after a backslash
+    int c = src[p]; advance();
+    if (c == 'n') return '\n'; if (c == 't') return '\t'; if (c == '0') return 0;
+    return c;                                    // \\ \' \"
+}
+
+// two-character operators first, then one-character ones
+char *op() {
+    int a = src[p]; int b = src[p + 1];
+    if (b == '=') {
+        if (a == '=') return "'=='"; if (a == '!') return "'!='"; if (a == '<') return "'<='"; if (a == '>') return "'>='";
+    }
+    if (a == '&' && b == '&') return "'&&'";
+    if (a == '|' && b == '|') return "'||'";
+    if (a == '(') return "'('"; if (a == ')') return "')'"; if (a == '{') return "'{'"; if (a == '}') return "'}'";
+    if (a == '[') return "'['"; if (a == ']') return "']'"; if (a == ',') return "','"; if (a == ';') return "';'";
+    if (a == '+') return "'+'"; if (a == '-') return "'-'"; if (a == '*') return "'*'"; if (a == '/') return "'/'";
+    if (a == '%') return "'%'"; if (a == '&') return "'&'"; if (a == '!') return "'!'"; if (a == '=') return "'='";
+    if (a == '<') return "'<'"; if (a == '>') return "'>'";
+    return "?";
+}
+
+void skip() {
+    while (1) {
+        if (isspace(src[p])) advance();
+        else if (src[p] == '/' && src[p + 1] == '/') { while (src[p] && src[p] != '\n') advance(); }
+        else if (src[p] == '/' && src[p + 1] == '*') {
+            advance(); advance();
+            while (src[p] && !(src[p] == '*' && src[p + 1] == '/')) advance();
+            advance(); advance();
+        } else return;
+    }
+}
+
+int main() {
+    // getchar returns a 32-bit C int but Tiny's int is 64 bits.  On x86-64 its EOF (-1) arrives as
+    // 4294967295; on RISC-V the ABI sign-extends it to -1.  Every real byte is 0..255, so test for that.
+    int c = getchar();
+    while (c >= 0 && c < 256) { src[len] = c; len = len + 1; c = getchar(); }
+    line = 1; col = 1;
+    while (1) {
+        skip();
+        int l = line; int k = col; int s = p;
+        c = src[p];
+        if (c == 0) { head(l, k, "end of file"); putchar('\n'); return 0; }
+        if (isdigit(c)) {
+            int v = 0;
+            while (isdigit(src[p])) { v = v * 10 + src[p] - '0'; advance(); }
+            head(l, k, "integer"); putchar(' '); putnum(v);
+        } else if (isalpha(c)) {
+            while (isalpha(src[p]) || isdigit(src[p])) advance();
+            char *kw = keyword(s);
+            if (kw) head(l, k, kw);
+            else { head(l, k, "identifier"); putchar(' '); int i; for (i = s; i < p; i = i + 1) putchar(src[i]); }
+        } else if (c == '\'') {
+            int v;
+            advance();
+            if (src[p] == '\\') { advance(); v = escape(); } else { v = src[p]; advance(); }
+            advance();
+            head(l, k, "integer"); putchar(' '); putnum(v);
+        } else if (c == '"') {
+            int n = 0;
+            advance();
+            head(l, k, "string"); putstr(" \"");
+            while (src[p] != '"') {
+                int b;
+                if (src[p] == '\\') { advance(); b = escape(); } else { b = src[p]; advance(); }
+                if (b == '\n') putstr("\\n");
+                else if (b >= 32 && b < 127) putchar(b);
+                else { putstr("\\x"); puthex(b); }
+                n = n + 1;
+            }
+            advance();
+            putstr("\" ("); putnum(n); putstr(" bytes)");
+        } else {
+            char *o = op();
+            head(l, k, o);
+            advance();
+            if (strlen(o) == 4) advance();       // a two-character operator, like '=='
+        }
+        putchar('\n');
+    }
+    return 0;
+}

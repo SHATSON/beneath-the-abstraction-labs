@@ -1,0 +1,49 @@
+# slo.test.yml - promtool unit tests: synthetic counters, one sample a minute, and the alerts expected.
+rule_files: [slo.rules.yml]
+evaluation_interval: 1m
+tests:
+  - name: 10% errors after 7 hours of clean traffic - a slow burn, never a fast one
+    interval: 1m
+    input_series:
+      - series: 'http_requests_total{job="shop",http_response_status_code="200"}'
+        values: '0+540x800'                      # 9 good requests a second throughout
+      - series: 'http_requests_total{job="shop",http_response_status_code="500"}'
+        values: '0x420 0+60x380'                # from minute 421, 1 failure a second: a 10% error ratio
+    alert_rule_test:
+      - {eval_time: 450m, alertname: SLOFastBurn, exp_alerts: []}
+      - {eval_time: 600m, alertname: SLOSlowBurn, exp_alerts: []}
+      - eval_time: 660m
+        alertname: SLOSlowBurn
+        exp_alerts:
+          - exp_labels: {severity: page}
+            exp_annotations: {summary: "burning error budget at over 6x: 5% of it gone in 6h"}
+      - {eval_time: 660m, alertname: SLOFastBurn, exp_alerts: []}
+    promql_expr_test:
+      - expr: slo:sli_error:ratio_rate5m
+        eval_time: 660m
+        exp_samples: [{labels: 'slo:sli_error:ratio_rate5m', value: 0.1}]
+  - name: 30% errors for an hour after 7 clean hours - fast burn within 30 minutes, cleared minutes after recovery
+    interval: 1m
+    input_series:
+      - series: 'http_requests_total{job="shop",http_response_status_code="200"}'
+        values: '0+420x600'
+      - series: 'http_requests_total{job="shop",http_response_status_code="500"}'
+        values: '0x420 0+180x60 10800x100'      # 3 failures a second from minute 421 to 480, then none
+    alert_rule_test:
+      - {eval_time: 440m, alertname: SLOFastBurn, exp_alerts: []}
+      - eval_time: 450m
+        alertname: SLOFastBurn
+        exp_alerts:
+          - exp_labels: {severity: page}
+            exp_annotations: {summary: "burning error budget at over 14.4x: 2% of it gone in 1h"}
+      - {eval_time: 450m, alertname: SLOSlowBurn, exp_alerts: []}
+      - eval_time: 478m
+        alertname: SLOSlowBurn
+        exp_alerts:
+          - exp_labels: {severity: page}
+            exp_annotations: {summary: "burning error budget at over 6x: 5% of it gone in 6h"}
+      - {eval_time: 490m, alertname: SLOFastBurn, exp_alerts: []}
+    promql_expr_test:
+      - expr: slo:sli_error:ratio_rate1h > bool 0.144     # the long window is still burning...
+        eval_time: 490m
+        exp_samples: [{labels: '{}', value: 1}]

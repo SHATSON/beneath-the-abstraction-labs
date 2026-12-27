@@ -1,0 +1,17 @@
+# opens-ebpf/Cargo.toml
+[package]
+name = "opens-ebpf"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+
+[dependencies]
+aya-ebpf = "=0.1.1"
+
+[[bin]]
+name = "opens"
+path = "src/main.rs"
+
+[profile.release]
+panic = "abort"
+debug = 2

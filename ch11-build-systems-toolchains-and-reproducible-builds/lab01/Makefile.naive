@@ -1,0 +1,14 @@
+# Makefile.naive - looks right, and is missing something.
+CC      = gcc
+CFLAGS  = -O2 -Wall
+LDLIBS  = -lm
+
+app: main.o vec.o
+	$(CC) $^ $(LDLIBS) -o $@
+
+%.o: src/%.c
+	$(CC) $(CFLAGS) -c $< -o $@
+
+clean:
+	rm -f app *.o
+.PHONY: clean

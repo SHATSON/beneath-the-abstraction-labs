@@ -1,0 +1,9 @@
+# .cargo/config.toml - The thumbv7m target's core library is built from source (rust-src), so no prebuilt target is needed.
+[build]
+target = "thumbv7m-none-eabi"
+
+[unstable]
+build-std = ["core"]
+
+[target.thumbv7m-none-eabi]
+runner = "qemu-system-arm -M lm3s6965evb -nographic -monitor none -serial none -semihosting-config enable=on,target=native -kernel"

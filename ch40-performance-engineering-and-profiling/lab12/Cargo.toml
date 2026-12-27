@@ -1,0 +1,7 @@
+
+[dev-dependencies]
+criterion = "0.5"
+
+[[bench]]
+name = "freq"
+harness = false

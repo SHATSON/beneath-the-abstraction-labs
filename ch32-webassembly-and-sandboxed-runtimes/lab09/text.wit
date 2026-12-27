@@ -1,0 +1,16 @@
+// text.wit - the interface both guests implement and the host calls.
+package lab:text@0.1.0;
+
+interface analyze {
+  record stats {
+    words: u32,
+    chars: u32,
+    longest: string,
+  }
+  analyze: func(text: string) -> stats;
+  shout: func(text: string) -> string;
+}
+
+world plugin {
+  export analyze;
+}

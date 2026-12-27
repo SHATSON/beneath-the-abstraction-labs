@@ -1,0 +1,18 @@
+# build output
+*.o
+*.a
+*.so
+*.elf
+*.bin
+*.img
+*.iso
+*.qcow2
+build/
+target/
+__pycache__/
+*.pyc
+# the book is not part of this repository
+*.pdf
+*.docx
+*.doc
+*.epub

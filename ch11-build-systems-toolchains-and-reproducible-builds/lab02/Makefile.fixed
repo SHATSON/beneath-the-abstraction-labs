@@ -1,0 +1,9 @@
+# Makefile.fixed - say what main.o really needs
+app: main.o
+	gcc main.o -o app
+
+version.h: gen-version.sh
+	./gen-version.sh
+
+main.o: main.c version.h
+	gcc -c main.c -o main.o

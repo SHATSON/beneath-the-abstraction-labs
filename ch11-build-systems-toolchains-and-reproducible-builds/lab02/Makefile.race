@@ -1,0 +1,9 @@
+# Makefile.race - works with make, fails with make -j
+app: version.h main.o
+	gcc main.o -o app
+
+version.h:
+	./gen-version.sh
+
+main.o: main.c
+	gcc -c main.c -o main.o

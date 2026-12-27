@@ -1,0 +1,7 @@
+FROM debian:12
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential clang gdb dwarves xxd python3 libgmp-dev \
+      gcc-s390x-linux-gnu qemu-user-static hyperfine ca-certificates git \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /work
+CMD ["bash"]

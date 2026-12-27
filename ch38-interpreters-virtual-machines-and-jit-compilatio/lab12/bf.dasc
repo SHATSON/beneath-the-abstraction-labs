@@ -1,0 +1,193 @@
+/* bf.dasc - Lab 12: Brainfuck three ways.
+       bf -m simple|opt|jit|count prog.b
+   simple: one step per source character, with the matching brackets found before the run.
+   opt:    the program is first translated to a small IR - runs of + - and of < > folded into one
+           ADD n or MOVE n, and [-] (set the cell to zero) recognised as CLEAR - which is interpreted.
+   jit:    the same IR translated to x86-64 with DynASM and run as one function.
+   count:  opt, counting what it executes.
+   Cells are bytes that wrap around; the tape has 65536 of them and the pointer starts at the left end.
+   The tape pointer is not checked, as in most Brainfuck implementations. */
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <sys/mman.h>
+#include "../src/luajit/dynasm/dasm_proto.h"
+#include "../src/luajit/dynasm/dasm_x86.h"
+
+|.arch x64
+|.actionlist actions
+|.section code
+|.globals GLOB_
+
+enum { ADD, MOVE, OUT, IN, JZ, JNZ, CLEAR };          /* IR operations */
+typedef struct { int op, n; } Ins;                    /* n: amount, or the index of the matching bracket */
+#define TAPE 65536
+static uint8_t tape[TAPE];
+
+static char *read_file(const char *path, long *len) {
+    FILE *f = fopen(path, "rb"); if (!f) { perror(path); exit(1); }
+    fseek(f, 0, SEEK_END); *len = ftell(f); rewind(f);
+    char *s = malloc(*len + 1); if (fread(s, 1, *len, f) != (size_t)*len) exit(1); s[*len] = 0; fclose(f);
+    return s;
+}
+
+/* simple: match[i] = index of the bracket matching the one at i */
+static void run_simple(const char *p, long len) {
+    long *match = malloc(len * sizeof *match), *st = malloc(len * sizeof *st), sp = 0;
+    for (long i = 0; i < len; i++) {
+        if (p[i] == '[') st[sp++] = i;
+        else if (p[i] == ']') { if (!sp) { fprintf(stderr, "unmatched ]\n"); exit(1); } long j = st[--sp]; match[i] = j; match[j] = i; }
+    }
+    if (sp) { fprintf(stderr, "unmatched [\n"); exit(1); }
+    uint8_t *t = tape;
+    for (long pc = 0; pc < len; pc++) {
+        switch (p[pc]) {
+        case '+': (*t)++; break;
+        case '-': (*t)--; break;
+        case '>': t++; break;
+        case '<': t--; break;
+        case '.': putchar(*t); break;
+        case ',': { int c = getchar(); *t = c == EOF ? 0 : c; break; }
+        case '[': if (!*t) pc = match[pc]; break;
+        case ']': if (*t) pc = match[pc]; break;
+        }
+    }
+}
+
+static Ins *translate(const char *p, long len, int *n_out) {
+    Ins *code = malloc((len + 1) * sizeof *code); int n = 0, *st = malloc((len + 1) * sizeof *st), sp = 0;
+    for (long i = 0; i < len; i++) {
+        char c = p[i];
+        if (c == '+' || c == '-' || c == '>' || c == '<') {
+            int op = (c == '+' || c == '-') ? ADD : MOVE, d = (c == '+' || c == '>') ? 1 : -1;
+            if (n > 0 && code[n - 1].op == op) code[n - 1].n += d; else code[n++] = (Ins){op, d};
+            if (code[n - 1].n == 0) n--;                 /* +- or >< cancel out */
+        } else if (c == '.') code[n++] = (Ins){OUT, 0};
+        else if (c == ',') code[n++] = (Ins){IN, 0};
+        else if (c == '[') { st[sp++] = n; code[n++] = (Ins){JZ, 0}; }
+        else if (c == ']') {
+            if (!sp) { fprintf(stderr, "unmatched ]\n"); exit(1); }
+            int j = st[--sp];
+            if (n - j == 2 && code[j + 1].op == ADD && (code[j + 1].n & 1)) { n = j; code[n++] = (Ins){CLEAR, 0}; continue; }
+            code[j].n = n; code[n++] = (Ins){JNZ, j};
+        }
+    }
+    if (sp) { fprintf(stderr, "unmatched [\n"); exit(1); }
+    *n_out = n;
+    return code;
+}
+
+static void run_opt(const Ins *code, int n) {
+    uint8_t *t = tape;
+    for (int pc = 0; pc < n; pc++) {
+        switch (code[pc].op) {
+        case ADD: *t += code[pc].n; break;
+        case MOVE: t += code[pc].n; break;
+        case OUT: putchar(*t); break;
+        case IN: { int c = getchar(); *t = c == EOF ? 0 : c; break; }
+        case JZ: if (!*t) pc = code[pc].n; break;
+        case JNZ: if (*t) pc = code[pc].n; break;
+        case CLEAR: *t = 0; break;
+        }
+    }
+}
+
+/* count: run_opt again, counting the IR instructions executed, by kind, and the source characters
+   they stand for (an ADD 5 is five +; a CLEAR is counted as its three characters, [-], although the
+   simple interpreter runs that loop once for every unit in the cell) */
+static void run_count(const Ins *code, int n) {
+    static const char *names[] = {"ADD", "MOVE", "OUT", "IN", "JZ", "JNZ", "CLEAR"};
+    long long count[7] = {0}, chars = 0;
+    uint8_t *t = tape;
+    for (int pc = 0; pc < n; pc++) {
+        count[code[pc].op]++;
+        chars += (code[pc].op == ADD || code[pc].op == MOVE) ? labs(code[pc].n) : code[pc].op == CLEAR ? 3 : 1;
+        switch (code[pc].op) {
+        case ADD: *t += code[pc].n; break;
+        case MOVE: t += code[pc].n; break;
+        case OUT: putchar(*t); break;
+        case IN: { int c = getchar(); *t = c == EOF ? 0 : c; break; }
+        case JZ: if (!*t) pc = code[pc].n; break;
+        case JNZ: if (*t) pc = code[pc].n; break;
+        case CLEAR: *t = 0; break;
+        }
+    }
+    long long total = 0;
+    for (int i = 0; i < 7; i++) total += count[i];
+    for (int i = 0; i < 7; i++) fprintf(stderr, "%-6s %14lld  %5.1f%%\n", names[i], count[i], 100.0 * count[i] / total);
+    fprintf(stderr, "IR instructions executed: %lld, standing for at least %lld source characters\n", total, chars);
+}
+
+static int bf_getchar(void) { int c = getchar(); return c == EOF ? 0 : c; }
+
+/* jit: rbx holds the tape pointer for the whole run (rbx is callee-saved, so putchar keeps it) */
+static void run_jit(const Ins *code, int n) {
+    dasm_State *state, **Dst = &state;
+    void *labels[GLOB__MAX];
+    dasm_init(Dst, DASM_MAXSECTION);
+    dasm_setupglobal(Dst, labels, GLOB__MAX);
+    dasm_setup(Dst, actions);
+    dasm_growpc(Dst, n + 1);                           /* a dynamic label per IR instruction */
+    |.code
+    | push rbx
+    | mov rbx, rdi
+    for (int pc = 0; pc < n; pc++) {
+        int k = code[pc].n;
+        switch (code[pc].op) {
+        case ADD:
+            | add byte [rbx], k
+            break;
+        case MOVE:
+            | add rbx, k
+            break;
+        case CLEAR:
+            | mov byte [rbx], 0
+            break;
+        case OUT:
+            | movzx edi, byte [rbx]
+            | mov64 rax, (uintptr_t)putchar
+            | call rax
+            break;
+        case IN:
+            | mov64 rax, (uintptr_t)bf_getchar
+            | call rax
+            | mov byte [rbx], al
+            break;
+        case JZ:                                       /* [ : skip the loop if the cell is 0 */
+            | cmp byte [rbx], 0
+            | je =>k+1
+            |=>pc+1:
+            break;
+        case JNZ:                                      /* ] : back to just after the [ */
+            | cmp byte [rbx], 0
+            | jne =>k+1
+            |=>pc+1:
+            break;
+        }
+    }
+    | pop rbx
+    | ret
+    size_t size;
+    if (dasm_link(Dst, &size) != DASM_S_OK) { fprintf(stderr, "dasm_link failed\n"); exit(1); }
+    void *mem = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    dasm_encode(Dst, mem);
+    dasm_free(Dst);
+    mprotect(mem, size, PROT_READ | PROT_EXEC);
+    if (getenv("BF_STATS")) fprintf(stderr, "bf: %d IR instructions, %zu bytes of machine code\n", n, size);
+    ((void (*)(uint8_t *))mem)(tape);
+}
+
+int main(int argc, char **argv) {
+    if (argc != 4 || strcmp(argv[1], "-m")) { fprintf(stderr, "usage: bf -m simple|opt|jit|count prog.b\n"); return 2; }
+    long len; char *p = read_file(argv[3], &len);
+    int n;
+    if (!strcmp(argv[2], "simple")) run_simple(p, len);
+    else if (!strcmp(argv[2], "opt")) { Ins *c = translate(p, len, &n); run_opt(c, n); }
+    else if (!strcmp(argv[2], "jit")) { Ins *c = translate(p, len, &n); run_jit(c, n); }
+    else if (!strcmp(argv[2], "count")) { Ins *c = translate(p, len, &n); run_count(c, n); }
+    else { fprintf(stderr, "bf: unknown mode %s\n", argv[2]); return 2; }
+    fflush(stdout);
+    return 0;
+}

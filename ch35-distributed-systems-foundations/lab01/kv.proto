@@ -1,0 +1,16 @@
+// kv.proto - a tiny key-value service: the unit of work for Labs 1 and 5
+syntax = "proto3";
+package kv;
+
+service KV {
+  rpc Get (GetRequest) returns (GetReply);
+  rpc Put (PutRequest) returns (PutReply);
+  rpc Incr (IncrRequest) returns (IncrReply);   // not idempotent: running it twice adds twice
+}
+
+message GetRequest  { string key = 1; }
+message GetReply    { string value = 1; bool found = 2; }
+message PutRequest  { string key = 1; string value = 2; }
+message PutReply    {}
+message IncrRequest { string key = 1; int64 delta = 2; string request_id = 3; }  // request_id: optional dedup key
+message IncrReply   { int64 value = 1; }

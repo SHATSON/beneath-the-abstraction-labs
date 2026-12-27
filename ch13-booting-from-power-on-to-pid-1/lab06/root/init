@@ -1,0 +1,10 @@
+#!/bin/busybox sh
+# /init - the first program the kernel runs from an initramfs
+/bin/busybox --install -s           # create symlinks for every applet in /bin and /sbin
+mount -t proc     proc     /proc
+mount -t sysfs    sysfs    /sys
+mount -t devtmpfs devtmpfs /dev
+echo "initramfs up after $(cut -d' ' -f1 /proc/uptime) s; $(ls /bin | wc -l) commands available"
+echo "root filesystem: $(grep ' / ' /proc/mounts)"
+echo "memory used by the initramfs: $(du -sk / -x 2>/dev/null | cut -f1) KiB"
+exec setsid cttyhack sh              # an interactive shell with a controlling terminal
