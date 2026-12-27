@@ -91,5 +91,5 @@ environment and lists what each chapter needs. Only open-source tools are used.
 
 ## License
 
-<!-- Choose a license for the code before publishing the repository, for example MIT or Apache-2.0, and add it as LICENSE. -->
-To be decided by the author.
+The code in this repository is released under the [MIT License](LICENSE). The license covers these source files
+only; the book *Beneath the Abstraction* is copyright Pamba Shatson Fasco and is not licensed here.
